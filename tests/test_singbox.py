@@ -4,16 +4,18 @@ import socket
 import threading
 import unittest
 from contextlib import nullcontext
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from vpn_audit.models import Node
 from vpn_audit.singbox import (
     DEFAULT_SPEED_BYTES,
     SingBoxError,
     UnsupportedProfile,
+    _https_request,
     _parse_https_url,
     _socks_connect,
     audit_tunnel,
+    ping_via_proxy,
     speed_test,
 )
 
@@ -41,6 +43,71 @@ class SingBoxHelperTests(unittest.TestCase):
     def test_non_https_targets_are_rejected(self) -> None:
         with self.assertRaises(SingBoxError):
             _parse_https_url("http://example.com/")
+
+    @patch("vpn_audit.singbox._socks_connect")
+    @patch("vpn_audit.singbox.ssl.create_default_context")
+    def test_https_request_sends_head_and_does_not_count_a_body(
+        self, create_context, socks_connect
+    ) -> None:
+        fake_socket = MagicMock()
+        fake_socket.recv.return_value = (
+            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"
+        )
+        fake_socket.__enter__.return_value = fake_socket
+        context = MagicMock()
+        context.wrap_socket.return_value = fake_socket
+        create_context.return_value = context
+        socks_connect.return_value = fake_socket
+
+        status, received, _elapsed = _https_request(
+            1080,
+            "https://check.example/ping",
+            timeout=1.0,
+            method="HEAD",
+        )
+
+        self.assertEqual(status, 204)
+        self.assertEqual(received, 0)
+        sent_request = fake_socket.sendall.call_args.args[0]
+        self.assertTrue(sent_request.startswith(b"HEAD /ping HTTP/1.1\r\n"))
+
+    @patch("vpn_audit.singbox._https_request")
+    @patch("vpn_audit.singbox._sing_box_session", return_value=nullcontext(1080))
+    def test_proxy_ping_runs_repeated_https_samples_through_one_core(
+        self, _session, https_request
+    ) -> None:
+        https_request.side_effect = [
+            (204, 0, 0.100),
+            (204, 0, 0.110),
+            (204, 0, 0.120),
+        ]
+        node = Node(
+            "profile",
+            "vless",
+            "edge.example",
+            443,
+            core_outbound={"type": "vless", "server": "edge.example"},
+        )
+
+        result = ping_via_proxy(
+            node,
+            binary="sing-box",
+            test_url="https://check.example/ping",
+            method="HEAD",
+            timeout=3.0,
+            samples=3,
+        )
+
+        self.assertEqual(result.target_host, "check.example")
+        self.assertEqual(result.method, "HEAD")
+        self.assertEqual(result.http_statuses, (204, 204, 204))
+        self.assertEqual(result.samples_ms, (100.0, 110.0, 120.0))
+        self.assertEqual(https_request.call_count, 3)
+        self.assertTrue(
+            all(
+                call.kwargs["method"] == "HEAD" for call in https_request.call_args_list
+            )
+        )
 
     def test_socks5_connect_negotiation(self) -> None:
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from statistics import fmean
+from statistics import median
 from typing import Any
 
 
@@ -18,7 +18,7 @@ class Node:
     port: int
     clients: tuple[str, ...] = ()
     aliases: tuple[str, ...] = ()
-    # Temporary sing-box outbound used only for an explicitly requested tunnel probe.
+    # Temporary sing-box outbound used for proxy ping and explicit tunnel probes.
     # It may contain credentials, so keep it out of repr/comparisons and all exports.
     core_outbound: dict[str, Any] | None = field(
         default=None, repr=False, compare=False
@@ -35,10 +35,17 @@ class Node:
         return f"{host}:{self.port}"
 
 
+class ProbeMethod(str, Enum):
+    TCP = "tcp"
+    PROXY_GET = "proxy_get"
+    PROXY_HEAD = "proxy_head"
+
+
 class ProbeStatus(str, Enum):
     REACHABLE = "reachable"
     SLOW = "slow"
-    DEAD = "dead"
+    NO_RESPONSE = "no_response"
+    TARGET_ERROR = "target_error"
     UNSUPPORTED = "unsupported"
     NOT_TESTED = "not_tested"
 
@@ -49,12 +56,15 @@ class ProbeResult:
     status: ProbeStatus
     samples_ms: tuple[float, ...] = ()
     message: str = ""
+    method: ProbeMethod = ProbeMethod.TCP
+    http_statuses: tuple[int, ...] = ()
+    target_host: str | None = None
 
     @property
     def latency_ms(self) -> float | None:
         if not self.samples_ms:
             return None
-        return fmean(self.samples_ms)
+        return median(self.samples_ms)
 
     @property
     def jitter_ms(self) -> float | None:
