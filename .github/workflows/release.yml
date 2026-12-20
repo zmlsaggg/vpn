@@ -29,7 +29,18 @@ jobs:
           python -m pip install -e .
 
       - name: Run tests
-        run: python -m unittest discover -s tests -v
+        shell: pwsh
+        run: |
+          python -m unittest discover -s tests -v 2>&1 | Tee-Object -FilePath unittest-output.txt
+          $testExitCode = $LASTEXITCODE
+          if ($testExitCode -ne 0) {
+            $failureLines = Select-String -Path unittest-output.txt -Pattern '^(FAIL|ERROR):|^[A-Za-z_][A-Za-z0-9_.]*Error:|^FAILED '
+            foreach ($line in $failureLines) {
+              $message = $line.Line.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+              Write-Output "::error title=Unit test failure::$message"
+            }
+            exit $testExitCode
+          }
 
       - name: Build single-file Windows executable
         run: >-
