@@ -181,6 +181,7 @@ Endpoint = [2001:db8::9]:51820
                         ),
                     ),
                 )
+            database.close()
             nodes = parse_profile_file(path, "v2rayN")
             self.assertEqual(len(nodes), 1)
             self.assertEqual((nodes[0].host, nodes[0].port), ("db.example", 2053))
