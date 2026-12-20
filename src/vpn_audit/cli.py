@@ -9,28 +9,50 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from .discovery import ScanReport, scan_profiles
-from .models import ProbeResult, ProbeStatus
-from .probe import ProbeConfig, probe_nodes, untested_results
+from .models import ProbeMethod, ProbeResult, ProbeStatus
+from .probe import (
+    ProbeConfig,
+    probe_nodes,
+    probe_nodes_via_proxy,
+    untested_results,
+)
 from .report import export_report
 from .singbox import (
+    DEFAULT_PING_TIMEOUT,
+    DEFAULT_PING_URL,
     SingBoxError,
     audit_tunnel,
     find_sing_box,
+    validate_https_url,
 )
 
 _STATUS_LABELS = {
-    ProbeStatus.REACHABLE: "TCP ДОСТУПЕН",
-    ProbeStatus.SLOW: "TCP ЛАГИ",
-    ProbeStatus.DEAD: "TCP НЕ ОТВЕЧАЕТ",
-    ProbeStatus.UNSUPPORTED: "НУЖЕН UDP/CORE",
+    ProbeStatus.REACHABLE: "ОТВЕТ ЕСТЬ",
+    ProbeStatus.SLOW: "МЕДЛЕННО/НЕСТАБИЛЬНО",
+    ProbeStatus.NO_RESPONSE: "НЕТ ОТВЕТА",
+    ProbeStatus.TARGET_ERROR: "HTTP 5XX ЦЕЛИ",
+    ProbeStatus.UNSUPPORTED: "НЕ ПОДДЕРЖАН",
     ProbeStatus.NOT_TESTED: "НЕ ПРОВЕРЕН",
+}
+_METHOD_OPTIONS = {
+    "proxy-get": ProbeMethod.PROXY_GET,
+    "proxy-head": ProbeMethod.PROXY_HEAD,
+    "tcp": ProbeMethod.TCP,
+}
+_METHOD_LABELS = {
+    ProbeMethod.PROXY_GET: "VPN GET",
+    ProbeMethod.PROXY_HEAD: "VPN HEAD",
+    ProbeMethod.TCP: "TCP connect only",
 }
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="vpn-audit",
-        description="Локально находит VPN-профили и проверяет доступность TCP-портов узлов.",
+        description=(
+            "Локально находит VPN-профили и проверяет HTTPS-ответ через VPN-ядро "
+            "(TCP connect доступен как отдельная диагностика)."
+        ),
     )
     parser.add_argument(
         "--cli", action="store_true", help="показать результат в терминале"
@@ -43,16 +65,35 @@ def build_parser() -> argparse.ArgumentParser:
         help="добавить папку профилей (можно указать несколько раз)",
     )
     parser.add_argument(
+        "--ping-method",
+        choices=tuple(_METHOD_OPTIONS),
+        default="proxy-get",
+        help="proxy-get (по умолчанию), proxy-head или tcp (только порт)",
+    )
+    parser.add_argument(
+        "--ping-url",
+        "--tunnel-url",
+        dest="ping_url",
+        default=DEFAULT_PING_URL,
+        help="HTTPS-цель для ping через прокси и TLS/SNI (по умолчанию Cloudflare 204)",
+    )
+    parser.add_argument(
         "--timeout",
         type=float,
         default=2.0,
-        help="таймаут одного TCP-подключения в секундах (по умолчанию: 2)",
+        help="таймаут TCP connect в секундах (по умолчанию: 2)",
+    )
+    parser.add_argument(
+        "--request-timeout",
+        type=float,
+        default=DEFAULT_PING_TIMEOUT,
+        help="таймаут каждого VPN HTTP-запроса в секундах (по умолчанию: 7)",
     )
     parser.add_argument(
         "--samples",
         type=int,
         default=3,
-        help="число TCP-проверок каждого узла, от 1 до 10 (по умолчанию: 3)",
+        help="число попыток (1–5 для VPN ping, 1–10 для TCP; по умолчанию: 3)",
     )
     parser.add_argument(
         "--no-probe",
@@ -68,12 +109,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--tunnel-check",
         action="store_true",
-        help="дополнительно проверить авторизацию и HTTPS через sing-box",
-    )
-    parser.add_argument(
-        "--tunnel-url",
-        default="https://example.com/",
-        help="HTTPS-цель для проверки туннеля/SNI (по умолчанию example.com)",
+        help="дополнительно сравнить HTTPS через VPN с прямым TLS/SNI",
     )
     parser.add_argument(
         "--sing-box",
@@ -81,7 +117,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="путь к sing-box; иначе используется PATH или SING_BOX_PATH",
     )
-    parser.add_argument("--version", action="version", version="vpn-audit 0.2.0")
+    parser.add_argument("--version", action="version", version="vpn-audit 0.3.0")
     return parser
 
 
@@ -93,8 +129,17 @@ def _truncate(value: str, width: int) -> str:
 
 
 def _print_table(results: tuple[ProbeResult, ...]) -> None:
-    headers = ("СТАТУС", "ПРОФИЛЬ", "КЛИЕНТ", "ТИП", "АДРЕС", "PING", "ДЖИТТЕР")
-    widths = (16, 26, 18, 10, 34, 10, 10)
+    headers = (
+        "СТАТУС",
+        "МЕТОД",
+        "ПРОФИЛЬ",
+        "КЛИЕНТ",
+        "ТИП",
+        "АДРЕС",
+        "МЕДИАНА",
+        "РАЗБРОС",
+    )
+    widths = (22, 13, 22, 16, 10, 32, 11, 10)
     row_format = "  ".join("{:<" + str(width) + "}" for width in widths)
     print(row_format.format(*headers))
     print("  ".join("─" * width for width in widths))
@@ -106,29 +151,41 @@ def _print_table(results: tuple[ProbeResult, ...]) -> None:
         clients = ", ".join(result.node.clients) or "—"
         row = (
             _STATUS_LABELS[result.status],
-            _truncate(result.node.name, widths[1]),
-            _truncate(clients, widths[2]),
+            _truncate(_METHOD_LABELS[result.method], widths[1]),
+            _truncate(result.node.name, widths[2]),
+            _truncate(clients, widths[3]),
             result.node.protocol,
-            _truncate(result.node.endpoint, widths[4]),
+            _truncate(result.node.endpoint, widths[5]),
             latency,
             jitter,
         )
         print(row_format.format(*row))
         if result.message:
-            print(f"    {_truncate(result.message, 116)}")
+            print(f"    {_truncate(result.message, 150)}")
 
 
 def _summary(scan: ScanReport, results: tuple[ProbeResult, ...]) -> str:
     counts = Counter(result.status for result in results)
+    method = results[0].method if results else ProbeMethod.PROXY_GET
+    if method is ProbeMethod.TCP:
+        result_summary = (
+            f"TCP connect ответы: {counts[ProbeStatus.REACHABLE]} | "
+            f"медленно: {counts[ProbeStatus.SLOW]} | "
+            f"нет ответа: {counts[ProbeStatus.NO_RESPONSE]}"
+        )
+    else:
+        result_summary = (
+            f"{_METHOD_LABELS[method]} ответы: {counts[ProbeStatus.REACHABLE]} | "
+            f"медленно/нестабильно: {counts[ProbeStatus.SLOW]} | "
+            f"без HTTP-ответа: {counts[ProbeStatus.NO_RESPONSE]} | "
+            f"ошибка тестовой цели: {counts[ProbeStatus.TARGET_ERROR]}"
+        )
     return (
         f"Найдено клиентов: {len(scan.clients)} ({', '.join(scan.clients) or 'нет'}) | "
         f"файлов: {scan.files_scanned} | профилей: {scan.profiles_found} | "
-        f"уникальных endpoint'ов: {len(scan.nodes)} | "
-        f"TCP доступно: {counts[ProbeStatus.REACHABLE]} | "
-        f"TCP лаги: {counts[ProbeStatus.SLOW]} | "
-        f"TCP не отвечает: {counts[ProbeStatus.DEAD]} | "
-        f"нужен UDP/core: {counts[ProbeStatus.UNSUPPORTED]} | "
-        f"без проверки: {counts[ProbeStatus.NOT_TESTED]}"
+        f"уникальных профилей: {len(scan.nodes)} | {result_summary} | "
+        f"не проверено/не поддержано: "
+        f"{counts[ProbeStatus.NOT_TESTED] + counts[ProbeStatus.UNSUPPORTED]}"
     )
 
 
@@ -136,23 +193,51 @@ def run_cli(args: argparse.Namespace) -> int:
     if not 0.1 <= args.timeout <= 15:
         print("Ошибка: --timeout должен быть от 0.1 до 15 секунд.", file=sys.stderr)
         return 2
-    if not 1 <= args.samples <= 10:
-        print("Ошибка: --samples должен быть от 1 до 10.", file=sys.stderr)
+    if not 0.5 <= args.request_timeout <= 60:
+        print(
+            "Ошибка: --request-timeout должен быть от 0.5 до 60 секунд.",
+            file=sys.stderr,
+        )
+        return 2
+    method = _METHOD_OPTIONS[args.ping_method]
+    max_samples = 10 if method is ProbeMethod.TCP else 5
+    if not 1 <= args.samples <= max_samples:
+        print(
+            f"Ошибка: --samples должен быть от 1 до {max_samples} для выбранного метода.",
+            file=sys.stderr,
+        )
         return 2
     if args.no_probe and args.tunnel_check:
         print("Ошибка: --no-probe несовместим с --tunnel-check.", file=sys.stderr)
         return 2
+    if not args.no_probe and method is not ProbeMethod.TCP:
+        try:
+            validate_https_url(args.ping_url)
+        except SingBoxError as error:
+            print(f"Ошибка: {error}", file=sys.stderr)
+            return 2
 
     scan = scan_profiles(extra_dirs=args.scan_dir)
+    config = ProbeConfig(
+        timeout_seconds=args.timeout,
+        samples=args.samples if method is ProbeMethod.TCP else min(args.samples, 5),
+    )
     if args.no_probe:
-        results = untested_results(scan.nodes)
+        results = untested_results(scan.nodes, method=method)
+    elif method is ProbeMethod.TCP:
+        results = probe_nodes(scan.nodes, config)
     else:
-        results = probe_nodes(
+        results = probe_nodes_via_proxy(
             scan.nodes,
-            ProbeConfig(timeout_seconds=args.timeout, samples=args.samples),
+            binary=find_sing_box(args.sing_box),
+            test_url=args.ping_url,
+            method=method,
+            timeout=args.request_timeout,
+            config=config,
+            workers=8,
         )
 
-    print("VPN Audit — локальный сканер профилей")
+    print("VPN Audit — локальная проверка профилей")
     print(_summary(scan, results))
     if results:
         _print_table(results)
@@ -164,24 +249,22 @@ def run_cli(args: argparse.Namespace) -> int:
     for warning in scan.warnings:
         print(f"Предупреждение: {warning}")
     if args.tunnel_check:
-        print("\nПроверка VPN-авторизации и HTTPS через sing-box:")
+        print("\nСравнение HTTPS через VPN и прямого TLS/SNI:")
         binary = find_sing_box(args.sing_box)
         if not binary:
-            print("sing-box не найден; используйте --sing-box PATH или SING_BOX_PATH.")
+            print("sing-box не найден; укажите --sing-box PATH или SING_BOX_PATH.")
         else:
             for node in scan.nodes:
                 label = f"{node.name} ({node.endpoint})"
                 if not node.core_outbound:
-                    print(
-                        f"{label}: формат профиля пока не поддержан для core-проверки."
-                    )
+                    print(f"{label}: формат пока не поддержан для core-проверки.")
                     continue
                 try:
                     tunnel = audit_tunnel(
                         node,
                         binary=binary,
-                        test_url=args.tunnel_url,
-                        timeout=max(5.0, args.timeout),
+                        test_url=args.ping_url,
+                        timeout=args.request_timeout,
                     )
                     state = "OK" if tunnel.success else "FAIL"
                     latency = (
@@ -191,11 +274,16 @@ def run_cli(args: argparse.Namespace) -> int:
                     )
                     print(f"{label}: {state}{latency}; {tunnel.message}")
                 except SingBoxError as error:
-                    print(f"{label}: FAIL; {error}")
+                    print(f"{label}: не проверен; {error}")
+    elif method is ProbeMethod.TCP:
+        print(
+            "Важно: TCP connect проверяет только порт и системный DNS; "
+            "он не проверяет авторизацию или трафик через VPN."
+        )
     else:
         print(
-            "Важно: TCP-проверка не проверяет авторизацию или трафик через туннель. "
-            "Для этого используйте --tunnel-check с установленным sing-box."
+            "Важно: HTTP-ответ через VPN проверяет путь к одной тестовой цели. "
+            "Отсутствие ответа не доказывает, что узел выключен или заблокирован."
         )
 
     if args.json_out:
@@ -219,7 +307,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         or args.json_out
         or args.tunnel_check
         or args.sing_box
+        or "--ping-method" in raw_argv
+        or "--ping-url" in raw_argv
         or "--tunnel-url" in raw_argv
+        or "--request-timeout" in raw_argv
         or "--timeout" in raw_argv
         or "--samples" in raw_argv
     )

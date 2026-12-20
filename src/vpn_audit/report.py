@@ -21,6 +21,9 @@ def _result_row(result: ProbeResult) -> dict[str, object]:
         "host": result.node.host,
         "port": result.node.port,
         "status": result.status.value,
+        "method": result.method.value,
+        "target_host": result.target_host,
+        "http_statuses": ",".join(map(str, result.http_statuses)) or None,
         "latency_ms": round(result.latency_ms, 2)
         if result.latency_ms is not None
         else None,
@@ -43,14 +46,21 @@ def export_report(
 
     if suffix == ".json":
         counts = Counter(result.status.value for result in result_list)
+        methods = sorted({result.method.value for result in result_list})
         document = {
             "generated_at": datetime.now(timezone.utc).isoformat(),
-            "scope": "TCP endpoint reachability only; no VPN authentication or tunneled traffic test",
+            "scope": methods or ["no network probe"],
             "summary": {
                 "clients": list(scan.clients),
                 "files_scanned": scan.files_scanned,
                 "profiles_found_before_deduplication": scan.profiles_found,
-                "unique_endpoints": len(scan.nodes),
+                "unique_profiles": len(scan.nodes),
+                "unique_endpoints": len(
+                    {
+                        (node.protocol.casefold(), node.host.casefold(), node.port)
+                        for node in scan.nodes
+                    }
+                ),
                 "status_counts": dict(counts),
             },
             "results": [_result_row(result) for result in result_list],
@@ -71,6 +81,9 @@ def export_report(
                     "host",
                     "port",
                     "status",
+                    "method",
+                    "target_host",
+                    "http_statuses",
                     "latency_ms",
                     "jitter_ms",
                     "message",

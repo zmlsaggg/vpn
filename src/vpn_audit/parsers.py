@@ -1,7 +1,9 @@
 """Read-only parsers for common share links and local proxy-profile formats.
 
-Only endpoint metadata is emitted. Usernames, passwords, UUIDs, private keys,
-subscription URLs, and original configuration text are deliberately discarded.
+Endpoint metadata is always emitted. Supported formats may additionally yield a
+hidden in-memory sing-box outbound for user-requested proxy checks; credentials
+never appear in reprs, logs, tables, or exported reports. Subscription URLs and
+original configuration text are discarded.
 """
 
 from __future__ import annotations

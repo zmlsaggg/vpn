@@ -8,8 +8,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from vpn_audit.discovery import scan_profiles
-from vpn_audit.models import Node, ProbeResult, ProbeStatus, merge_nodes
+from vpn_audit.discovery import ScanReport, scan_profiles
+from vpn_audit.models import Node, ProbeMethod, ProbeResult, ProbeStatus, merge_nodes
 from vpn_audit.probe import ProbeConfig, probe_node, probe_nodes
 from vpn_audit.report import export_report
 
@@ -106,12 +106,22 @@ class ReportTests(unittest.TestCase):
             ("Happ",),
             core_outbound={"uuid": "private-profile-uuid", "password": "secret"},
         )
-        scan = scan_profiles(include_defaults=False)
-        scan = type(scan)(
-            nodes=(node,),
+        second_profile = Node(
+            "Amsterdam backup",
+            "vless",
+            "edge.example",
+            443,
+            ("Happ",),
+            core_outbound={
+                "uuid": "another-private-uuid",
+                "password": "another-secret",
+            },
+        )
+        scan = ScanReport(
+            nodes=(node, second_profile),
             clients=("Happ",),
             files_scanned=1,
-            profiles_found=1,
+            profiles_found=2,
             warnings=(),
         )
         with tempfile.TemporaryDirectory() as directory:
@@ -120,7 +130,12 @@ class ReportTests(unittest.TestCase):
                 output,
                 (
                     ProbeResult(
-                        node, ProbeStatus.NOT_TESTED, message="not probed in test"
+                        node,
+                        ProbeStatus.NOT_TESTED,
+                        message="not probed in test",
+                        method=ProbeMethod.PROXY_GET,
+                        http_statuses=(204,),
+                        target_host="ping.example",
                     ),
                 ),
                 scan,
@@ -128,6 +143,11 @@ class ReportTests(unittest.TestCase):
             content = output.read_text(encoding="utf-8")
             report = json.loads(content)
             self.assertEqual(report["results"][0]["host"], "edge.example")
+            self.assertEqual(report["results"][0]["method"], "proxy_get")
+            self.assertEqual(report["results"][0]["target_host"], "ping.example")
+            self.assertEqual(report["scope"], ["proxy_get"])
+            self.assertEqual(report["summary"]["unique_profiles"], 2)
+            self.assertEqual(report["summary"]["unique_endpoints"], 1)
             self.assertNotIn("/tmp/", content)
             self.assertNotIn("password", content.casefold())
             self.assertNotIn("uuid", content.casefold())

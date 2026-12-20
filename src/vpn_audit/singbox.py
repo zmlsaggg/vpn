@@ -1,9 +1,9 @@
-"""Optional sing-box runtime for opt-in, authenticated VPN tunnel probes.
+"""Optional sing-box runtime for per-profile proxy pings and tunnel probes.
 
 This module launches only a sing-box binary selected from PATH, SING_BOX_PATH,
-or an explicit path. It writes a short-lived read-only profile config to a
-private temporary directory, exposes its SOCKS listener on loopback, performs
-one bounded HTTPS request, then terminates the core and removes the config.
+or an explicit path. It writes a short-lived profile config to a private
+temporary directory, exposes its SOCKS listener on loopback, performs bounded
+HTTPS requests, then terminates the core and removes the config.
 """
 
 from __future__ import annotations
@@ -28,7 +28,9 @@ from urllib.parse import quote, urlsplit
 
 from .models import Node
 
-DEFAULT_TUNNEL_URL = "https://example.com/"
+DEFAULT_PING_URL = "https://cp.cloudflare.com/generate_204"
+DEFAULT_PING_TIMEOUT = 7.0
+DEFAULT_TUNNEL_URL = DEFAULT_PING_URL
 DEFAULT_SPEED_URL = "https://speed.cloudflare.com/__down?bytes=5242880"
 DEFAULT_SPEED_BYTES = 5 * 1024 * 1024
 
@@ -54,6 +56,15 @@ class TunnelAudit:
     direct_tls_ok: bool | None
     direct_tls_ms: float | None
     message: str
+
+
+@dataclass(frozen=True)
+class ProxyPingAudit:
+    target_host: str
+    method: str
+    samples_ms: tuple[float, ...]
+    http_statuses: tuple[int, ...]
+    failures: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -296,6 +307,12 @@ def _parse_https_url(url: str) -> tuple[str, int, str, str]:
     return host, port, path, host_header
 
 
+def validate_https_url(url: str) -> str:
+    """Validate an HTTPS test target and return its normalized hostname."""
+
+    return _parse_https_url(url)[0]
+
+
 def _read_http_headers(sock: socket.socket, initial: bytes = b"") -> tuple[int, bytes]:
     data = bytearray(initial)
     while b"\r\n\r\n" not in data:
@@ -321,6 +338,26 @@ def _https_get(
     *,
     max_body_bytes: int = 0,
 ) -> tuple[int, int, float]:
+    return _https_request(
+        local_port,
+        url,
+        timeout,
+        method="GET",
+        max_body_bytes=max_body_bytes,
+    )
+
+
+def _https_request(
+    local_port: int,
+    url: str,
+    timeout: float,
+    *,
+    method: str,
+    max_body_bytes: int = 0,
+) -> tuple[int, int, float]:
+    method = method.upper()
+    if method not in {"GET", "HEAD"}:
+        raise ValueError("method must be GET or HEAD")
     host, port, path, host_header = _parse_https_url(url)
     started = time.perf_counter()
     raw = _socks_connect(local_port, host, port, timeout)
@@ -332,17 +369,17 @@ def _https_get(
     ):
         tls_socket.settimeout(timeout)
         request = (
-            f"GET {path} HTTP/1.1\r\n"
+            f"{method} {path} HTTP/1.1\r\n"
             f"Host: {host_header}\r\n"
-            "User-Agent: VPN-Audit/0.2\r\n"
+            "User-Agent: VPN-Audit/0.3\r\n"
             "Accept: */*\r\n"
             "Accept-Encoding: identity\r\n"
             "Connection: close\r\n\r\n"
         ).encode("ascii", errors="strict")
         tls_socket.sendall(request)
         status, initial_body = _read_http_headers(tls_socket)
-        received = len(initial_body)
-        if max_body_bytes:
+        received = 0 if method == "HEAD" else len(initial_body)
+        if method == "GET" and max_body_bytes:
             received = min(received, max_body_bytes)
             while received < max_body_bytes:
                 chunk = tls_socket.recv(min(64 * 1024, max_body_bytes - received))
@@ -416,14 +453,78 @@ def audit_tunnel(
 
 def _safe_probe_error(error: BaseException) -> str:
     if isinstance(error, (TimeoutError, socket.timeout)):
-        return "Истёк таймаут при подключении или HTTPS-запросе через VPN."
+        return "Истёк таймаут подключения или HTTPS-ответа через VPN."
+    if isinstance(error, socket.gaierror):
+        return "Не удалось разрешить имя VPN-узла или тестовой цели."
+    if isinstance(error, ConnectionRefusedError):
+        return "Удалённая сторона отказала в TCP-соединении."
     if isinstance(error, ssl.SSLCertVerificationError):
         return "TLS-сертификат тестового сайта не прошёл проверку."
     if isinstance(error, ssl.SSLError):
-        return "TLS handshake через туннель не прошёл; возможен reset, но это не диагноз ТСПУ."
+        return "TLS handshake через туннель не прошёл; это не диагноз ТСПУ."
     if isinstance(error, SingBoxError):
         return str(error)
     return "Не удалось получить HTTPS-ответ через VPN-туннель."
+
+
+def ping_via_proxy(
+    node: Node,
+    *,
+    binary: str | Path | None = None,
+    test_url: str = DEFAULT_PING_URL,
+    method: str = "GET",
+    timeout: float = DEFAULT_PING_TIMEOUT,
+    samples: int = 3,
+) -> ProxyPingAudit:
+    """Measure complete HTTPS request latency through one profile's VPN tunnel.
+
+    Each sample opens a fresh target TCP/TLS connection through a loopback SOCKS
+    inbound. The target hostname is sent to SOCKS as a domain; resolution is
+    handled by sing-box/core configuration rather than by this app's TCP probe.
+    The core's startup time is excluded; request timings include the SOCKS
+    CONNECT, target TLS handshake, and first HTTP response headers.
+    """
+
+    method = method.upper()
+    if method not in {"GET", "HEAD"}:
+        raise ValueError("method must be GET or HEAD")
+    if not 0.5 <= timeout <= 60:
+        raise ValueError("timeout must be between 0.5 and 60 seconds")
+    if not 1 <= samples <= 5:
+        raise ValueError("samples must be between 1 and 5")
+    if not node.core_outbound:
+        raise UnsupportedProfile(
+            "Для этого профиля не удалось безопасно собрать sing-box outbound."
+        )
+
+    host, _port, _path, _host_header = _parse_https_url(test_url)
+    timings: list[float] = []
+    statuses: list[int] = []
+    failures: list[str] = []
+    with _sing_box_session(node, binary) as local_port:
+        for _ in range(samples):
+            try:
+                status, _received, elapsed = _https_request(
+                    local_port,
+                    test_url,
+                    timeout,
+                    method=method,
+                )
+            except (OSError, ssl.SSLError, SingBoxError) as error:
+                failures.append(_safe_probe_error(error))
+            else:
+                if not 100 <= status <= 599:
+                    failures.append("Тестовый сервер вернул некорректный HTTP-код.")
+                    continue
+                statuses.append(status)
+                timings.append(elapsed * 1000.0)
+    return ProxyPingAudit(
+        target_host=host,
+        method=method,
+        samples_ms=tuple(timings),
+        http_statuses=tuple(statuses),
+        failures=tuple(failures),
+    )
 
 
 def speed_test(
